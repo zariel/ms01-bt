@@ -50,8 +50,9 @@ NOISE_PROTOCOL = b'Noise_NNpsk0_25519_ChaChaPoly_SHA256'
 NOISE_PROLOGUE = b'NoiseAPIInit\x00\x00'
 
 HANDSHAKE_TIMEOUT = 10.0
-# Home Assistant pings every 20 s.
-IDLE_TIMEOUT = 90.0
+# aioesphomeapi pings only when it has received nothing for 20 s, which a proxy streaming advertisements never
+# allows, so the proxy pings a client that has sent nothing for an interval and drops it after a second one.
+KEEPALIVE_INTERVAL = 60.0
 FLUSH_TIMEOUT = 2.0
 CONNECT_TIMEOUT = 30.0
 ADVERTISEMENT_BATCH_INTERVAL = 0.1
@@ -326,12 +327,25 @@ class Client:
         sender = asyncio.create_task(self.send_outbox())
         self.server.clients.add(self)
         self.radio.add(self.consumer)
+        # The keepalive waits on the read rather than cancelling it, which could drop half a frame.
+        read: asyncio.Task | None = None
+        pinged = False
         try:
             while not self.closing:
-                async with asyncio.timeout(IDLE_TIMEOUT):
-                    number, payload = await self.frames.read()
+                read = read or asyncio.create_task(self.frames.read())
+                done, _ = await asyncio.wait({read}, timeout=KEEPALIVE_INTERVAL)
+                if not done:
+                    if pinged:
+                        raise TimeoutError('no answer to a keepalive ping')
+                    self.send(api_pb2.PingRequest())
+                    pinged = True
+                    continue
+                number, payload = read.result()
+                read, pinged = None, False
                 await self.dispatch(number, payload)
         finally:
+            if read is not None:
+                read.cancel()
             self.server.clients.discard(self)
             self.radio.remove(self.consumer)
             await self.release()

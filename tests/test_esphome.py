@@ -58,6 +58,9 @@ RANDOM = 1
 NOISE_KEY = base64.b64encode(bytes(range(32))).decode()
 # ESPHome's BluetoothProxyFeature: passive scan, active connections, remote caching, raw advertisements, state and mode.
 FEATURES = 1 | 2 | 4 | 32 | 64
+# Plaintext frames (0x00, length, type) of ESPHome's PingRequest, type 7, and PingResponse, type 8, which are empty.
+PING_REQUEST = b'\x00\x00\x07'
+PING_RESPONSE = b'\x00\x00\x08'
 # ATT's characteristic properties: read, write without response, write, notify.
 PROPERTIES = 0x02 | 0x04 | 0x08 | 0x10
 
@@ -528,12 +531,41 @@ def test_a_connection_completed_by_the_controller_after_a_cancel_is_dropped() ->
     run(scenario())
 
 
-def test_idle_clients_are_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_client_that_sends_nothing_is_kept_by_answering_pings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """aioesphomeapi sends nothing while it hears from the proxy, so the proxy's own pings keep it connected."""
+
     async def scenario() -> None:
-        monkeypatch.setattr(esphome, 'IDLE_TIMEOUT', 0.3)
+        monkeypatch.setattr(esphome, 'KEEPALIVE_INTERVAL', 0.2)
+        async with environment() as env, api_client(env) as client:
+            # Several intervals, all well inside the client's own 20 s keepalive.
+            await asyncio.sleep(1.5)
+            assert (await client.device_info()).name == 'test-proxy'
+
+    run(scenario())
+
+
+def test_a_client_that_does_not_answer_a_ping_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        monkeypatch.setattr(esphome, 'KEEPALIVE_INTERVAL', 0.3)
         async with environment() as env:
             reader, writer = await asyncio.open_connection('127.0.0.1', env.port)
-            assert await asyncio.wait_for(reader.read(), 5) == b''
+            assert await asyncio.wait_for(reader.read(), 5) == PING_REQUEST
+            writer.close()
+
+    run(scenario())
+
+
+def test_a_frame_split_across_a_ping_is_read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ping sent while half a frame has arrived loses none of it."""
+
+    async def scenario() -> None:
+        monkeypatch.setattr(esphome, 'KEEPALIVE_INTERVAL', 0.3)
+        async with environment() as env:
+            reader, writer = await asyncio.open_connection('127.0.0.1', env.port)
+            writer.write(PING_REQUEST[:1])
+            assert await asyncio.wait_for(reader.readexactly(len(PING_REQUEST)), 5) == PING_REQUEST
+            writer.write(PING_REQUEST[1:])
+            assert await asyncio.wait_for(reader.readexactly(len(PING_RESPONSE)), 5) == PING_RESPONSE
             writer.close()
 
     run(scenario())
