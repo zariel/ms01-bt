@@ -1,0 +1,56 @@
+# An unprivileged pod that claims the controller through usb-dra and runs the
+# probe against the warm chip, to check that the claim gives libusb a usable
+# device. It runs after the lab pod has gone (README.md).
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: ms01-bt-claim
+  namespace: kube-system
+spec:
+  devices:
+    requests:
+      - name: bt
+        exactly:
+          deviceClassName: mt7922-bt.usb.jacaudi.dev
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ms01-bt-claim
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: ms01-bt-claim
+spec:
+  # A nodeSelector, not nodeName, so that the scheduler allocates the claim.
+  nodeSelector:
+    kubernetes.io/hostname: k8s-1
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  resourceClaims:
+    - name: bt
+      resourceClaimName: ms01-bt-claim
+  containers:
+    - name: probe
+      image: docker.io/library/debian:trixie-slim
+      command: [sleep, infinity]
+      env:
+        - name: PATH
+          value: /nix/lab/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          memory: 1Gi
+        claims:
+          - name: bt
+      volumeMounts:
+        - name: nix
+          mountPath: /nix
+  volumes:
+    - name: nix
+      emptyDir: {}

@@ -1,0 +1,50 @@
+# The privileged lab pod for hardware validation on k8s-1 (plan phase 4). It
+# unbinds and unloads btusb, resets the Bluetooth chip and records usbmon, so
+# create it only after the operator approves it for the task at hand, and
+# delete it afterwards. The tooling arrives as a Nix closure (README.md).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ms01-bt-lab
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: ms01-bt-lab
+spec:
+  nodeName: k8s-1
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: lab
+      image: docker.io/library/debian:trixie-slim
+      command: [sleep, infinity]
+      env:
+        - name: PATH
+          value: /nix/lab/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      securityContext:
+        privileged: true
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          memory: 1Gi
+      volumeMounts:
+        - name: nix
+          mountPath: /nix
+        - name: work
+          mountPath: /work
+        # Only to compare the kernel's firmware with the pinned build.
+        - name: host-firmware
+          mountPath: /host/firmware
+          readOnly: true
+  volumes:
+    - name: nix
+      emptyDir: {}
+    - name: work
+      emptyDir: {}
+    - name: host-firmware
+      hostPath:
+        path: /usr/lib/firmware
+        type: Directory
