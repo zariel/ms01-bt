@@ -47,6 +47,9 @@ from tests.virtual import (
 
 TIMEOUT = 10.0
 CENTRAL_PUBLIC = 'A0:A1:A2:A3:A4:A5'
+# Home Assistant's identity for a proxy named test-proxy: the first six bytes of the name's SHA-256, dab01d73cbbc, with
+# the first byte's local bit set and multicast bit cleared. A release that changes it orphans every installed proxy.
+DEVICE_MAC = 'DA:B0:1D:73:CB:BC'
 CENTRAL_RANDOM = 'E0:E1:E2:E3:E4:E5'
 FIRST = 'C1:A0:00:00:00:01'
 SECOND = 'C1:B0:00:00:00:02'
@@ -165,14 +168,14 @@ async def subscribe_free(client: APIClient) -> list[tuple[int, int, list[int]]]:
     return updates
 
 
-def test_device_info_reports_the_public_address_and_exactly_the_supported_features() -> None:
-    """The unique id and Bluetooth address are the controller's public address, and no unsupported feature is claimed."""
+def test_device_info_reports_a_named_identity_and_exactly_the_supported_features() -> None:
+    """The identity comes from the name and the Bluetooth address from the radio, and no unsupported feature is claimed."""
 
     async def scenario() -> None:
         async with environment() as env, api_client(env) as client:
             info = await client.device_info()
             assert info.name == 'test-proxy'
-            assert info.mac_address == CENTRAL_PUBLIC
+            assert info.mac_address == DEVICE_MAC
             assert info.bluetooth_mac_address == CENTRAL_PUBLIC
             assert info.bluetooth_proxy_feature_flags == FEATURES == 103
             assert info.project_name == 'zariel.ms01-bt'
@@ -189,6 +192,14 @@ def test_device_info_reports_the_public_address_and_exactly_the_supported_featur
             assert (entities, services) == ([], [])
 
     run(scenario())
+
+
+def test_identities_are_locally_administered_unicast_and_never_change() -> None:
+    """The deployed name keeps its identity, and the address bits are fixed whatever the hash's first byte."""
+    # The first six bytes of each name's SHA-256, from sha256sum, are 0b49fcc042ff, 51f88ad60437 and a4ee519f77da.
+    assert esphome.device_mac('ms01-bt') == '0A:49:FC:C0:42:FF'
+    assert esphome.device_mac('ms01-bt-1') == '52:F8:8A:D6:04:37'
+    assert esphome.device_mac('ms01-bt-0') == 'A6:EE:51:9F:77:DA'
 
 
 def test_raw_advertisements_decode_to_the_advertiser_address() -> None:
@@ -543,9 +554,12 @@ def test_noise_rejects_the_wrong_key_and_a_plaintext_client() -> None:
     async def scenario() -> None:
         async with environment(noise_psk=base64.b64decode(NOISE_KEY)) as env:
             wrong = base64.b64encode(bytes(reversed(range(32)))).decode()
-            with pytest.raises(InvalidEncryptionKeyAPIError):
+            with pytest.raises(InvalidEncryptionKeyAPIError) as rejected:
                 async with api_client(env, wrong):
                     pass
+            # Home Assistant compares this address with the device's identity to tell a wrong key from a wrong device.
+            # ESPHome's firmware sends it as twelve lowercase hex digits; aioesphomeapi keeps at most sixteen characters.
+            assert (rejected.value.received_name, rejected.value.received_mac) == ('test-proxy', 'dab01d73cbbc')
             with pytest.raises(RequiresEncryptionAPIError):
                 async with api_client(env):
                     pass

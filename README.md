@@ -47,6 +47,18 @@ connections are not counted against them, so Home Assistant cannot starve
 matter.js. The hardware's own limit on simultaneous connections has not been
 measured, so the default is a guess.
 
+The name is also the device's identity. Home Assistant keeps an ESPHome
+device's MAC address as its identity and refuses a device at the same host
+that reports another, so the proxy reports an address derived from the name
+rather than the controller's, which changes whenever the pod opens another
+node's radio. The controller's address is the device's Bluetooth address,
+which Home Assistant updates on each connection. Renaming the proxy therefore
+makes it a different device, to be removed from Home Assistant and added
+again. Several proxies each need their own name and their own address for
+Home Assistant, which replicas of one Deployment behind one Service do not
+have; a StatefulSet with `--name=$(POD_NAME)` and a headless Service gives
+each pod both.
+
 ```sh
 MS01_BT_NOISE_PSK=<base64 of 32 bytes> podman run ghcr.io/zariel/ms01-bt \
   ws://matter-server.default.svc/ble --esphome-port 6053

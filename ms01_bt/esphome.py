@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -154,7 +155,10 @@ async def accept_noise(
         writer.write(noise_frame(b'\x01Bad indicator byte'))
         raise ProtocolError('plaintext client on an encrypted port')
     await reader.readexactly(int.from_bytes(header[1:], 'big'))
-    writer.write(noise_frame(b'\x01' + name.encode() + b'\x00' + mac.encode() + b'\x00'))
+    # The hello's address is twelve hex digits, as ESPHome's firmware sends it: aioesphomeapi cuts it at sixteen
+    # characters, and Home Assistant compares it with the device's identity when it rejects a key.
+    hello_mac = mac.replace(':', '').lower()
+    writer.write(noise_frame(b'\x01' + name.encode() + b'\x00' + hello_mac.encode() + b'\x00'))
 
     noise = NoiseConnection.from_name(NOISE_PROTOCOL)
     noise.set_as_responder()
@@ -174,6 +178,19 @@ async def accept_noise(
 
 
 # Conversions
+
+
+def device_mac(name: str) -> str:
+    """The device's MAC address: a locally administered unicast address derived from its name.
+
+    Home Assistant keeps this address as the device's identity and refuses a
+    device at the same host that reports another, so it must not depend on the
+    radio the proxy opened. Another name, or any change to this derivation, is
+    a different device to Home Assistant.
+    """
+    octets = bytearray(hashlib.sha256(name.encode()).digest()[:6])
+    octets[0] = octets[0] & 0xFC | 0x02
+    return ':'.join(f'{octet:02X}' for octet in octets)
 
 
 def address_to_int(address: hci.Address) -> int:
@@ -249,7 +266,8 @@ class Server:
         self.name = name
         self.connections = connections
         self.noise_psk = noise_psk
-        self.mac = radio.device.public_address.to_string(with_type_qualifier=False)
+        self.mac = device_mac(name)
+        self.bluetooth_mac = radio.device.public_address.to_string(with_type_qualifier=False)
         self.clients: set[Client] = set()
 
     async def listen(self, host: str | None, port: int) -> asyncio.Server:
@@ -259,7 +277,7 @@ class Server:
 
     async def serve(self, port: int) -> None:
         async with await self.listen(None, port) as listener:
-            logger.info('ESPHome API on port %d as %s (%s)', port, self.name, self.mac)
+            logger.info('ESPHome API on port %d as %s (%s, Bluetooth %s)', port, self.name, self.mac, self.bluetooth_mac)
             await listener.serve_forever()
 
     def allocated(self) -> list[int]:
@@ -393,7 +411,7 @@ class Client:
                 project_name=PROJECT_NAME,
                 project_version=__version__,
                 bluetooth_proxy_feature_flags=FEATURES,
-                bluetooth_mac_address=self.server.mac,
+                bluetooth_mac_address=self.server.bluetooth_mac,
                 api_encryption_supported=False,
             )
         )
@@ -404,7 +422,7 @@ class Client:
     async def on_DeviceCapabilitiesRequest(self, request: api_pb2.DeviceCapabilitiesRequest) -> None:
         self.send(
             api_pb2.DeviceCapabilitiesResponse(
-                bluetooth_proxy=api_pb2.BluetoothProxyCapabilities(feature_flags=FEATURES, mac_address=self.server.mac)
+                bluetooth_proxy=api_pb2.BluetoothProxyCapabilities(feature_flags=FEATURES, mac_address=self.server.bluetooth_mac)
             )
         )
 
