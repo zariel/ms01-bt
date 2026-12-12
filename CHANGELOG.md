@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/zariel/ms01-bt/compare/v0.2.0...v0.2.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* keep the ESPHome identity when the proxy changes radio ([b23c447](https://github.com/zariel/ms01-bt/commit/b23c44778d509bbd31c38b956f9bcdd2c5481319))
+
 ## [0.2.0](https://github.com/zariel/ms01-bt/compare/v0.1.0...v0.2.0) (2026-12-12)
 
 
