@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/zariel/ms01-bt/compare/v0.2.2...v0.2.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* report the name-derived address as the Bluetooth address ([9316967](https://github.com/zariel/ms01-bt/commit/9316967a1f6368eb3e7565984842708801d0b43b))
+
 ## [0.2.2](https://github.com/zariel/ms01-bt/compare/v0.2.1...v0.2.2) (2026-12-12)
 
 
