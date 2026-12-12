@@ -14,111 +14,28 @@ import contextlib
 import struct
 
 import websockets
-from bumble.controller import Controller
-from bumble.core import UUID, AdvertisingData, PhysicalTransport
-from bumble.device import Device
-from bumble.gatt import Characteristic, CharacteristicValue, Service
-from bumble.hci import Address
-from bumble.host import Host
-from bumble.link import LocalLink
-from bumble.transport.common import AsyncPipeSink
+from bumble.core import UUID, AdvertisingData
 
-from tests.matter_server import Client, FakeServer
 from ms01_bt.proxy import serve
+from ms01_bt.radio import Radio
+from tests.matter_server import Client, FakeServer
+from tests.virtual import (
+    C1,
+    C2,
+    C3,
+    C3_VALUE,
+    HANDSHAKE_REQUEST,
+    HANDSHAKE_RESPONSE,
+    MATTER_SERVICE,
+    MATTER_SERVICE_DATA,
+    OTHER_ADDRESS,
+    PERIPHERAL_ADDRESS,
+    Peripheral,
+    VirtualLink,
+    device_on,
+)
 
-MATTER_SERVICE = '0000FFF6-0000-1000-8000-00805F9B34FB'
-C1 = '18EE2EF5-263D-4559-959F-4F9C429F9D11'
-C2 = '18EE2EF5-263D-4559-959F-4F9C429F9D12'
-C3 = '64630238-8772-45F2-B87D-748A83218F04'  # matter.js's MatterBle.C3_CHARACTERISTIC_UUID
-# Discriminator 3840, vendor 0xFFF1, product 0x8001: the advertisement of matter.js's test devices.
-MATTER_SERVICE_DATA = bytes.fromhex('00000ff1ff018000')
-C3_VALUE = b'additional data'
-HANDSHAKE_REQUEST = bytes.fromhex('656c04000000f40008')
-HANDSHAKE_RESPONSE = bytes.fromhex('656c0400f40005')
-PERIPHERAL_ADDRESS = 'C1:22:33:44:55:66'  # random static
-OTHER_ADDRESS = 'C7:88:99:AA:BB:CC'
 TIMEOUT = 10.0
-
-
-class VirtualLink(LocalLink):
-    """Bumble's local link, sending LE data from the address the connection uses.
-
-    LocalLink sends LE data from the sender's random address, so a central
-    connected with its public address, as the proxy is, never receives replies.
-    """
-
-    def send_acl_data(self, sender_controller, destination_address, transport, data) -> None:
-        connection = sender_controller.le_connections.get(destination_address)
-        destination = self.find_le_controller(destination_address)
-        if transport != PhysicalTransport.LE or connection is None or destination is None:
-            super().send_acl_data(sender_controller, destination_address, transport, data)
-            return
-        asyncio.get_running_loop().call_soon(destination.on_link_acl_data, connection.self_address, transport, data)
-
-
-def device_on(link: LocalLink, name: str, public: str, random: str) -> Device:
-    """A device whose public and random addresses differ, so the address type matters."""
-    controller = Controller(name, link=link, public_address=public)
-    return Device(name, address=Address(random), host=Host(controller, AsyncPipeSink(controller)))
-
-
-class Peripheral:
-    """A Matter commissionable peripheral that records the ATT traffic it receives."""
-
-    def __init__(self, link: LocalLink) -> None:
-        self.device = device_on(link, 'peripheral', '00:00:00:00:00:01', PERIPHERAL_ADDRESS)
-        # C1 writes as (ATT PDU name, value) and C2 CCCD changes as ('C2 indications', enabled), in arrival order.
-        self.received: list[tuple[str, object]] = []
-        self.connections = []
-        self.disconnections = []
-        self.c1 = Characteristic(
-            C1, Characteristic.Properties.WRITE, Characteristic.WRITEABLE, CharacteristicValue(write=self.on_c1)
-        )
-        self.c2 = Characteristic(C2, Characteristic.Properties.INDICATE, Characteristic.READABLE, b'')
-        self.c3 = Characteristic(C3, Characteristic.Properties.READ, Characteristic.READABLE, C3_VALUE)
-        self.c2.on('subscription', self.on_c2_subscription)
-        self.device.add_service(Service(MATTER_SERVICE, [self.c1, self.c2, self.c3]))
-        # An ATT request that the peripheral answers by dropping the link instead.
-        self.drop_link_on: str | None = None
-        self.device.on('connection', self.on_connection)
-        pdu_handler = self.device.gatt_server.on_gatt_pdu
-
-        def record_pdu(connection, pdu):
-            if pdu.name == self.drop_link_on:
-                asyncio.get_running_loop().create_task(connection.disconnect())
-                return
-            if getattr(pdu, 'attribute_handle', None) == self.c1.handle:
-                self.received.append((pdu.name, bytes(pdu.attribute_value)))
-            pdu_handler(connection, pdu)
-
-        self.device.gatt_server.on_gatt_pdu = record_pdu
-
-    def on_connection(self, connection) -> None:
-        self.connections.append(connection)
-        connection.on('disconnection', self.disconnections.append)
-
-    def on_c1(self, connection, value: bytes) -> None:
-        # Every BTP packet after the handshake is answered with one indication.
-        if value != HANDSHAKE_REQUEST:
-            asyncio.get_running_loop().create_task(self.indicate(b'ack:' + value))
-
-    def on_c2_subscription(self, connection, notify: bool, indicate: bool) -> None:
-        self.received.append(('C2 indications', indicate))
-        if indicate:
-            # A real peripheral answers the handshake as soon as C2 indications are enabled.
-            asyncio.get_running_loop().create_task(self.indicate(HANDSHAKE_RESPONSE))
-
-    async def indicate(self, value: bytes) -> None:
-        await self.device.indicate_subscribers(self.c2, value)
-
-    async def start(self) -> None:
-        await self.device.power_on()
-        data = AdvertisingData([
-            (AdvertisingData.FLAGS, bytes([0x06])),
-            (AdvertisingData.SERVICE_DATA_16_BIT_UUID, struct.pack('<H', 0xFFF6) + MATTER_SERVICE_DATA),
-        ])
-        # Like a commissionable device, it advertises again after a disconnection.
-        await self.device.start_advertising(advertising_data=bytes(data), advertising_interval_min=20, auto_restart=True)
 
 
 async def discover_matter_device(client: Client) -> dict:
@@ -146,7 +63,7 @@ async def setup():
     server = FakeServer()
     async with websockets.serve(server.handler, '127.0.0.1', 0) as ws_server:
         port = ws_server.sockets[0].getsockname()[1]
-        proxy = asyncio.create_task(serve(proxy_device, f'ws://127.0.0.1:{port}/ble'))
+        proxy = asyncio.create_task(serve(Radio(proxy_device), f'ws://127.0.0.1:{port}/ble'))
         try:
             client = await asyncio.wait_for(server.connected.get(), TIMEOUT)
             yield client, peripheral, proxy_device, server

@@ -9,15 +9,23 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
-      runtimePython = pkgs.python3.withPackages (ps: [
+      runtimePackages = ps: [
+        ps.aioesphomeapi
         ps.bumble
         ps.libusb1
-      ]);
-      python = pkgs.python3.withPackages (ps: [
-        ps.bumble
-        ps.libusb1
-        ps.pytest
-      ]);
+        ps.noiseprotocol
+      ];
+      runtimePython = pkgs.python3.withPackages runtimePackages;
+      python = pkgs.python3.withPackages (
+        ps:
+        runtimePackages ps
+        ++ [
+          ps.bleak-esphome
+          ps.bluetooth-data-tools
+          ps.habluetooth
+          ps.pytest
+        ]
+      );
       linuxFirmware = file: hash:
         pkgs.fetchurl {
           url = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/${file}?h=20261019";

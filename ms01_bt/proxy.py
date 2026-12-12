@@ -1,8 +1,8 @@
-"""A matterjs-server BLE proxy on the MT7922: the `/ble` WebSocket protocol, version 1, over Bumble.
+"""BLE proxies on the MT7922: matterjs-server's `/ble` WebSocket protocol and ESPHome's native API.
 
-    python -m ms01_bt.proxy ws://matter-server.default.svc/ble [--firmware-dir DIR]
+    python -m ms01_bt.proxy [ws://matter-server.default.svc/ble] [--esphome-port PORT] [--firmware-dir DIR]
 
-The protocol is matterjs-server's `docs/ble-proxy-protocol.md` (v1.6.1). The
+The `/ble` protocol is matterjs-server's `docs/ble-proxy-protocol.md` (v1.6.1). The
 server sends commands, which run one at a time in arrival order, so binary
 BTP writes reach the peripheral in the order the server sent them. Every
 message to the server goes through one queue, so responses, events and
@@ -21,6 +21,7 @@ import base64
 import dataclasses
 import json
 import logging
+import os
 import pathlib
 import signal
 import struct
@@ -29,11 +30,13 @@ from typing import Any
 import websockets
 from bumble import core, hci
 from bumble.core import UUID, AdvertisingData
-from bumble.device import Advertisement, Connection, ConnectionParametersPreferences, Device, Peer
+from bumble.device import Advertisement, Connection, Peer
 from bumble.gatt import GATT_CLIENT_CHARACTERISTIC_CONFIGURATION_DESCRIPTOR, Characteristic
 from bumble.gatt_client import CharacteristicProxy
 
+from ms01_bt import esphome
 from ms01_bt.controller import open_controller
+from ms01_bt.radio import Consumer, Radio, Scan
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +45,6 @@ HANDSHAKE_TIMEOUT = 10.0
 DEFAULT_CONNECT_TIMEOUT_MS = 30_000
 # BTP's largest segment is 244 bytes, which needs an ATT MTU of 247.
 REQUESTED_ATT_MTU = 247
-# Bumble's default of 720 ms dropped an Eve Thermo during service discovery on
-# k8s-1. Its one radio serves BLE and Thread, so it can miss connection events;
-# Android allows about 5 s.
-CONNECTION_PARAMETERS = {hci.Phy.LE_1M: ConnectionParametersPreferences(supervision_timeout=5000)}
 
 OPCODE_WRITE_DATA = 0x01
 OPCODE_NOTIFICATION = 0x02
@@ -142,15 +141,15 @@ class Link:
 
 
 class Session:
-    """Serves one WebSocket connection to matterjs-server with a powered-on device."""
+    """Serves one WebSocket connection to matterjs-server."""
 
-    def __init__(self, device: Device, websocket: websockets.ClientConnection) -> None:
-        self.device = device
+    def __init__(self, radio: Radio, websocket: websockets.ClientConnection) -> None:
+        self.radio = radio
+        self.consumer = Consumer(self.on_advertisement)
         self.websocket = websocket
         self.outbox: asyncio.Queue[str | bytes] = asyncio.Queue()
         self.links: dict[int, Link] = {}
         self.next_handle = 1
-        self.scanning = False
         self.scan_filter: frozenset[UUID] | None = None
         self.allow_duplicates = True
         self.reported: dict[str, str] = {}
@@ -160,7 +159,7 @@ class Session:
     async def run(self) -> None:
         await self.handshake()
         sender = asyncio.create_task(self.send_outbox())
-        self.device.on(Device.EVENT_ADVERTISEMENT, self.on_advertisement)
+        self.radio.add(self.consumer)
         try:
             async for message in self.websocket:
                 if isinstance(message, bytes):
@@ -168,7 +167,7 @@ class Session:
                 else:
                     await self.on_command(json.loads(message))
         finally:
-            self.device.remove_listener(Device.EVENT_ADVERTISEMENT, self.on_advertisement)
+            self.radio.remove(self.consumer)
             sender.cancel()
             await asyncio.gather(sender, return_exceptions=True)
             await self.release()
@@ -189,12 +188,10 @@ class Session:
 
     async def release(self) -> None:
         """Stops scanning and drops every peripheral, as the protocol requires when the socket closes."""
-        if self.scanning:
-            self.scanning = False
-            try:
-                await self.device.stop_scanning()
-            except Exception:
-                logger.warning('stopping the scan failed', exc_info=True)
+        try:
+            await self.radio.want(self.consumer, None)
+        except Exception:
+            logger.warning('stopping the scan failed', exc_info=True)
         for link in list(self.links.values()):
             link.closing = True
             try:
@@ -239,22 +236,17 @@ class Session:
         self.scan_filter = frozenset(parse_uuid(uuid) for uuid in uuids) or None
         self.allow_duplicates = bool(args.get('allow_duplicates', True))
         self.reported.clear()
-        if not self.scanning:
-            try:
-                await self.device.start_scanning(own_address_type=hci.OwnAddressType.PUBLIC)
-            except Exception as error:
-                raise CommandError('bluetooth_unavailable', f'cannot scan: {error}') from error
-            self.scanning = True
+        try:
+            await self.radio.want(self.consumer, Scan.ACTIVE)
+        except Exception as error:
+            raise CommandError('bluetooth_unavailable', f'cannot scan: {error}') from error
 
     async def do_stop_scan(self, args: dict[str, Any]) -> None:
-        if not self.scanning:
+        if self.consumer.scan is None:
             raise CommandError('not_scanning', 'no scan is active')
-        self.scanning = False
-        await self.device.stop_scanning()
+        await self.radio.want(self.consumer, None)
 
     def on_advertisement(self, advertisement: Advertisement) -> None:
-        if not self.scanning:
-            return
         event = discovery(advertisement)
         if self.scan_filter is not None:
             advertised = {UUID(uuid) for uuid in event['service_uuids']} | {UUID(uuid) for uuid in event['service_data']}
@@ -279,20 +271,16 @@ class Session:
             raise CommandError('device_not_found', f'{address} was not discovered in this session')
 
         timeout = args.get('timeout', DEFAULT_CONNECT_TIMEOUT_MS) / 1000
+        lost: list[int] = []
         try:
-            connection = await self.device.connect(
-                target,
-                connection_parameters_preferences=CONNECTION_PARAMETERS,
-                own_address_type=hci.OwnAddressType.PUBLIC,
-                timeout=timeout,
-            )
+            connection = await self.radio.connect(target, timeout, lost.append)
         except (TimeoutError, core.TimeoutError) as error:
             raise CommandError('timeout', f'connecting to {address} timed out') from error
         except Exception as error:
             raise CommandError('connection_failed', f'connecting to {address}: {error}') from error
 
-        lost: list[int] = []
-        connection.on(Connection.EVENT_DISCONNECTION, lost.append)
+        if lost:
+            raise CommandError('connection_failed', f'{address} disconnected: {hci.HCI_Constant.error_name(lost[0])}')
         peer = Peer(connection)
         try:
             await peer.request_mtu(REQUESTED_ATT_MTU)
@@ -446,11 +434,11 @@ class Session:
             logger.warning('BTP write to handle %d failed', handle, exc_info=True)
 
 
-async def serve(device: Device, url: str) -> None:
+async def serve(radio: Radio, url: str) -> None:
     """Serves matterjs-server at `url`, reconnecting with backoff whenever the socket closes."""
     async for websocket in websockets.connect(url, max_queue=None):
         try:
-            await Session(device, websocket).run()
+            await Session(radio, websocket).run()
         except websockets.ConnectionClosed as closed:
             logger.info('connection closed: %s', closed)
         except (TimeoutError, json.JSONDecodeError) as error:
@@ -458,35 +446,58 @@ async def serve(device: Device, url: str) -> None:
         await websocket.close()
 
 
-async def main_async(url: str, firmware_dir: pathlib.Path, snoop: pathlib.Path | None) -> None:
+async def main_async(args: argparse.Namespace, noise_psk: bytes | None) -> None:
     # SIGTERM, as Kubernetes sends it, cancels this task, so that peripherals are
     # released, the Bluetooth function is disabled and the snoop file is flushed.
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
-    async with open_controller(firmware_dir, snoop) as (device, transport):
+    async with open_controller(args.firmware_dir, args.snoop) as (device, transport):
         logger.info('controller up: public address %s', device.public_address)
-        served = asyncio.create_task(serve(device, url))
+        radio = Radio(device)
+        servers = []
+        if args.url:
+            servers.append(asyncio.create_task(serve(radio, args.url)))
+        if args.esphome_port is not None:
+            proxy = esphome.Server(radio, args.name, args.esphome_connections, noise_psk)
+            servers.append(asyncio.create_task(proxy.serve(args.esphome_port)))
         lost = asyncio.ensure_future(transport.source.terminated)
         try:
-            done, _ = await asyncio.wait({served, lost}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({*servers, lost}, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            served.cancel()
-            await asyncio.gather(served, return_exceptions=True)
+            for server in servers:
+                server.cancel()
+            await asyncio.gather(*servers, return_exceptions=True)
         if lost in done:
             raise SystemExit('the controller went away')
-        served.result()
+        for server in done:
+            server.result()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('url', help="matterjs-server's /ble endpoint")
+    parser.add_argument('url', nargs='?', help="matterjs-server's /ble endpoint")
+    parser.add_argument('--esphome-port', type=int, metavar='PORT', help="serve ESPHome's native API (Bluetooth proxy) on PORT")
+    parser.add_argument('--name', default='ms01-bt', help='the ESPHome device name')
+    parser.add_argument(
+        '--esphome-connections', type=int, default=2, metavar='N', help='peripheral connections that ESPHome clients may hold'
+    )
     parser.add_argument('--firmware-dir', type=pathlib.Path, default=pathlib.Path('/lib/firmware'))
     parser.add_argument('--snoop', type=pathlib.Path, metavar='FILE', help='write HCI traffic as btsnoop')
     parser.add_argument('--log-level', default='INFO')
     args = parser.parse_args()
+    if not args.url and args.esphome_port is None:
+        parser.error('give a matterjs-server URL, --esphome-port or both')
 
     logging.basicConfig(level=args.log_level.upper(), format='%(asctime)s %(name)s %(levelname)s %(message)s')
+    noise_psk = None
+    if encoded := os.environ.get(esphome.NOISE_PSK_ENV):
+        try:
+            noise_psk = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            noise_psk = b''
+        if len(noise_psk) != 32:
+            parser.error(f'{esphome.NOISE_PSK_ENV} must be the base64 of 32 bytes')
     try:
-        asyncio.run(main_async(args.url, args.firmware_dir, args.snoop))
+        asyncio.run(main_async(args, noise_psk))
     except asyncio.CancelledError:
         logger.info('stopped')
 

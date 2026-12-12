@@ -1,10 +1,12 @@
 # ms01-bt
 
 A BLE proxy for [matterjs-server](https://github.com/matter-js/matterjs-server)
-that runs on the Bluetooth controller built into the Minisforum MS-01: the USB
-half of a MediaTek MT7922 card (`0e8d:c616`). It lets matter.js commission
-Matter devices over Bluetooth from a Kubernetes pod, without the kernel's
-Bluetooth stack, host D-Bus or `hostNetwork`.
+and an ESPHome Bluetooth proxy for Home Assistant, both on the Bluetooth
+controller built into the Minisforum MS-01: the USB half of a MediaTek MT7922
+card (`0e8d:c616`). It lets matter.js commission Matter devices over Bluetooth
+from a Kubernetes pod, without the kernel's Bluetooth stack, host D-Bus or
+`hostNetwork`, and lets Home Assistant use the same controller for passive
+scanning and active connections.
 
 The proxy drives the controller from user space with
 [Bumble](https://github.com/google/bumble) over libusb. Bumble has no MediaTek
@@ -13,11 +15,14 @@ access, the WMT firmware download and enabling the Bluetooth function.
 `ms01_bt/proxy.py` then serves matterjs-server's `/ble` WebSocket protocol,
 version 1, as described in its
 [`docs/ble-proxy-protocol.md`](https://github.com/matter-js/matterjs-server/blob/main/docs/ble-proxy-protocol.md).
+`ms01_bt/esphome.py` serves ESPHome's native API, version 1.15, which Home
+Assistant's ESPHome integration uses to add the proxy as a Bluetooth proxy.
+`ms01_bt/radio.py` lets both share the one controller.
 
 ## Image
 
 `ghcr.io/zariel/ms01-bt` is built from the flake with Nix. It contains the
-proxy, Python with Bumble, and the MT7922 firmware
+proxy, Python with Bumble and aioesphomeapi, and the MT7922 firmware
 (`mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin` from linux-firmware 20261019). Its
 arguments are matterjs-server's `/ble` URL and, optionally, `--log-level` and
 `--snoop FILE` for an HCI capture:
@@ -31,6 +36,34 @@ backoff whenever the WebSocket closes. It exits if the controller goes away,
 and on SIGTERM it disconnects its peripherals and disables the Bluetooth
 function. While scanning, it reports only what the server's filter asks for,
 and it connects only to peripherals it has reported.
+
+### ESPHome proxy
+
+`--esphome-port PORT` serves the native API for Home Assistant, alongside the
+`/ble` proxy or alone. Give it `--name` (default `ms01-bt`), which Home
+Assistant shows as the device name, and `--esphome-connections` (default 2),
+the peripheral connections that ESPHome clients may hold. matterjs-server's
+connections are not counted against them, so Home Assistant cannot starve
+matter.js. The hardware's own limit on simultaneous connections has not been
+measured, so the default is a guess.
+
+```sh
+MS01_BT_NOISE_PSK=<base64 of 32 bytes> podman run ghcr.io/zariel/ms01-bt \
+  ws://matter-server.default.svc/ble --esphome-port 6053
+```
+
+The API is encrypted with Noise, in the same way as ESPHome's, when the
+environment variable `MS01_BT_NOISE_PSK` holds the base64 of a 32-byte key,
+which Home Assistant asks for when it adds the device. Without it the API is
+unencrypted and the proxy logs a warning. The proxy reports what Home
+Assistant needs from a Bluetooth proxy: passive scanning, active connections
+with remote caching, raw advertisements and scanner state and mode. It has no
+pairing, cache clearing or connection parameters.
+
+Both proxies scan through one controller. It scans while either wants it, and
+actively if either does, which restarts the scan when the mode changes. A
+connection attempt pauses the scan and runs alone, as ESPHome's proxies do, so
+advertisements stop briefly while one is made.
 
 The container needs the controller's USB device node and nothing else. With
 [usb-dra](https://github.com/jacaudi/usb-dra), a ResourceClaim on a
@@ -70,7 +103,9 @@ nix build .#image                 # the image, as a docker-archive
 ```
 
 The tests run the proxy on Bumble's virtual link against a simulated Matter
-peripheral and a test-side server that follows the protocol document.
+peripheral and a test-side server that follows the protocol document, and the
+ESPHome proxy against aioesphomeapi's own client. They do not run
+bleak-esphome or Home Assistant itself.
 
 ## Licence
 
