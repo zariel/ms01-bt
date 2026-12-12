@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/zariel/ms01-bt/compare/v0.2.1...v0.2.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* keep quiet ESPHome clients connected by pinging them ([76b637b](https://github.com/zariel/ms01-bt/commit/76b637b627a992057ed0c132ae554e889628f494))
+
 ## [0.2.1](https://github.com/zariel/ms01-bt/compare/v0.2.0...v0.2.1) (2026-12-12)
 
 
