@@ -51,10 +51,12 @@ The name is also the device's identity. Home Assistant keeps an ESPHome
 device's MAC address as its identity and refuses a device at the same host
 that reports another, so the proxy reports an address derived from the name
 rather than the controller's, which changes whenever the pod opens another
-node's radio. The controller's address is the device's Bluetooth address,
-which Home Assistant updates on each connection. Renaming the proxy therefore
-makes it a different device, to be removed from Home Assistant and added
-again. Several proxies each need their own name and their own address for
+node's radio. It reports the same address as its Bluetooth address, which
+Home Assistant uses only to name the scanner but keys its Bluetooth entry and
+saved advertisements on, so a move to another radio leaves none of them
+behind. The controller's own address is in the proxy's log. Renaming the
+proxy therefore makes it a different device, to be removed from Home
+Assistant and added again. Several proxies each need their own name and their own address for
 Home Assistant, which replicas of one Deployment behind one Service do not
 have; a StatefulSet with `--name=$(POD_NAME)` and a headless Service gives
 each pod both.

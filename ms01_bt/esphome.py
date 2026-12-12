@@ -185,9 +185,11 @@ def device_mac(name: str) -> str:
     """The device's MAC address: a locally administered unicast address derived from its name.
 
     Home Assistant keeps this address as the device's identity and refuses a
-    device at the same host that reports another, so it must not depend on the
-    radio the proxy opened. Another name, or any change to this derivation, is
-    a different device to Home Assistant.
+    device at the same host that reports another. The proxy reports it as its
+    Bluetooth address too, which Home Assistant uses only to name the scanner
+    and keys its Bluetooth entry and saved advertisements on. Neither may
+    depend on the radio the proxy opened. Another name, or any change to this
+    derivation, is a different device to Home Assistant.
     """
     octets = bytearray(hashlib.sha256(name.encode()).digest()[:6])
     octets[0] = octets[0] & 0xFC | 0x02
@@ -268,7 +270,6 @@ class Server:
         self.connections = connections
         self.noise_psk = noise_psk
         self.mac = device_mac(name)
-        self.bluetooth_mac = radio.device.public_address.to_string(with_type_qualifier=False)
         self.clients: set[Client] = set()
 
     async def listen(self, host: str | None, port: int) -> asyncio.Server:
@@ -278,7 +279,8 @@ class Server:
 
     async def serve(self, port: int) -> None:
         async with await self.listen(None, port) as listener:
-            logger.info('ESPHome API on port %d as %s (%s, Bluetooth %s)', port, self.name, self.mac, self.bluetooth_mac)
+            controller = self.radio.device.public_address.to_string(with_type_qualifier=False)
+            logger.info('ESPHome API on port %d as %s (%s, controller %s)', port, self.name, self.mac, controller)
             await listener.serve_forever()
 
     def allocated(self) -> list[int]:
@@ -425,7 +427,7 @@ class Client:
                 project_name=PROJECT_NAME,
                 project_version=__version__,
                 bluetooth_proxy_feature_flags=FEATURES,
-                bluetooth_mac_address=self.server.bluetooth_mac,
+                bluetooth_mac_address=self.server.mac,
                 api_encryption_supported=False,
             )
         )
@@ -436,7 +438,7 @@ class Client:
     async def on_DeviceCapabilitiesRequest(self, request: api_pb2.DeviceCapabilitiesRequest) -> None:
         self.send(
             api_pb2.DeviceCapabilitiesResponse(
-                bluetooth_proxy=api_pb2.BluetoothProxyCapabilities(feature_flags=FEATURES, mac_address=self.server.bluetooth_mac)
+                bluetooth_proxy=api_pb2.BluetoothProxyCapabilities(feature_flags=FEATURES, mac_address=self.server.mac)
             )
         )
 

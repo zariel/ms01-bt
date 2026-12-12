@@ -172,14 +172,14 @@ async def subscribe_free(client: APIClient) -> list[tuple[int, int, list[int]]]:
 
 
 def test_device_info_reports_a_named_identity_and_exactly_the_supported_features() -> None:
-    """The identity comes from the name and the Bluetooth address from the radio, and no unsupported feature is claimed."""
+    """The identity and the Bluetooth address come from the name, not the radio, and no unsupported feature is claimed."""
 
     async def scenario() -> None:
         async with environment() as env, api_client(env) as client:
             info = await client.device_info()
             assert info.name == 'test-proxy'
             assert info.mac_address == DEVICE_MAC
-            assert info.bluetooth_mac_address == CENTRAL_PUBLIC
+            assert info.bluetooth_mac_address == DEVICE_MAC
             assert info.bluetooth_proxy_feature_flags == FEATURES == 103
             assert info.project_name == 'zariel.ms01-bt'
             assert info.project_version
@@ -189,7 +189,7 @@ def test_device_info_reports_a_named_identity_and_exactly_the_supported_features
 
             capabilities = await client.device_capabilities()
             assert capabilities.bluetooth_proxy.feature_flags == FEATURES
-            assert capabilities.bluetooth_proxy.mac_address == CENTRAL_PUBLIC
+            assert capabilities.bluetooth_proxy.mac_address == DEVICE_MAC
 
             entities, services = await client.list_entities_services()
             assert (entities, services) == ([], [])
@@ -574,7 +574,7 @@ def test_a_frame_split_across_a_ping_is_read_whole(monkeypatch: pytest.MonkeyPat
 def test_noise_accepts_the_right_key() -> None:
     async def scenario() -> None:
         async with environment(noise_psk=base64.b64decode(NOISE_KEY)) as env, api_client(env, NOISE_KEY) as client:
-            assert (await client.device_info()).bluetooth_mac_address == CENTRAL_PUBLIC
+            assert (await client.device_info()).name == 'test-proxy'
             received: list[api_pb2.BluetoothLERawAdvertisement] = []
             client.subscribe_bluetooth_le_raw_advertisements(lambda batch: received.extend(batch.advertisements))
             await until(lambda: received)
