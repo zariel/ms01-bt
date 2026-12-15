@@ -35,6 +35,7 @@ WMT_EVENT_CODE = 0xE4
 WMT_CHUNK_SIZE = 250
 WMT_TIMEOUT = 10.0  # Linux HCI_INIT_TIMEOUT
 WMT_POLL_INTERVAL = 0.0005  # Linux waits 500 us between empty polls.
+MAX_STALE_EVENTS = 8
 
 # USB vendor requests: (bmRequestType, bRequest).
 REG_READ = (0xC0, 0x63)
@@ -281,6 +282,7 @@ class MediatekDriver(Driver):
         patch = parse_patch(load_firmware(self.firmware_dir, name))
         logger.info('MT%04x: %s, build %s', dev_id, name, patch.build_time)
 
+        await asyncio.to_thread(self._discard_stale_events)
         await self.download(patch)
         await self.registers.uhw_write(REG_EP_RST_OPT, EP_RST_IN_OUT_OPT)
         await self.wmt(WmtOp.FUNC_CTRL, 0, b'\x01')
@@ -326,13 +328,35 @@ class MediatekDriver(Driver):
     def _poll_wmt_event(self) -> bytes:
         # Runs in a worker thread: synchronous libusb transfers are safe
         # alongside the transport's event-handling thread.
-        request_type, request = WMT_EVENT_READ
         deadline = time.monotonic() + WMT_TIMEOUT
         while time.monotonic() < deadline:
-            event = self.usb.controlRead(
-                request_type, request, WMT_EVENT_READ_VALUE, 0, 64, CONTROL_TIMEOUT_MS
-            )
-            if event:
-                return bytes(event)
+            if event := self._read_wmt_event():
+                return event
             time.sleep(WMT_POLL_INTERVAL)
         raise FirmwareError('WMT event timed out')
+
+    def _discard_stale_events(self) -> None:
+        """Reads away WMT events that a previous user of the chip never read.
+
+        A process stopped between a WMT command and its reply leaves the reply
+        pending in the chip across USB reopens. Every later bring-up would then
+        read each reply one command late and fail on the mismatched op.
+        """
+        for _ in range(MAX_STALE_EVENTS):
+            event = self._read_wmt_event()
+            if not event:
+                return
+            logger.warning('discarded a stale WMT event %s', event.hex())
+        raise FirmwareError('WMT events keep arriving before any command')
+
+    def _read_wmt_event(self) -> bytes:
+        """Reads one pending WMT event, or nothing if none is ready."""
+        request_type, request = WMT_EVENT_READ
+        try:
+            return bytes(
+                self.usb.controlRead(request_type, request, WMT_EVENT_READ_VALUE, 0, 64, CONTROL_TIMEOUT_MS)
+            )
+        except usb1.USBErrorPipe:
+            # The chip sometimes stalls the read. Linux btmtk_usb_wmt_recv
+            # resubmits after any failed read, so a stall means no event yet.
+            return b''
