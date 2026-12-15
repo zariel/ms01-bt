@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/zariel/ms01-bt/compare/v0.2.3...v0.2.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* recover from WMT replies left unread in the MT7922 ([805dde1](https://github.com/zariel/ms01-bt/commit/805dde1f42243d9555196fa38a6bfcd032f1dff2))
+
 ## [0.2.3](https://github.com/zariel/ms01-bt/compare/v0.2.2...v0.2.3) (2026-12-12)
 
 
